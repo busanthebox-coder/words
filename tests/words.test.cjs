@@ -5,9 +5,14 @@ const vm = require('node:vm');
 const study = require('../words-study.js');
 const sessions = require('../words-session.js');
 const html = fs.readFileSync(require.resolve('../index.html'), 'utf8');
-const entries = JSON.parse(html.match(/<script id="payload" type="application\/json">([\s\S]*?)<\/script>/)[1]).entries;
+const payload = html.match(/<script id="payload" type="application\/json">([\s\S]*?)<\/script>/)[1];
+const detailFile = html.match(/const DETAIL_FILE = '([^']+)'/)[1];
+const detail = JSON.parse(fs.readFileSync(require.resolve('../' + detailFile), 'utf8'));
+const rows = ({keys, cols}) => cols[0].map((_, i) => Object.fromEntries(keys.map((k, c) => [k, cols[c][i]])));
+const entries = rows(JSON.parse(payload));
+const okFetch = async () => ({ok:true, json:async () => structuredClone(detail)});
 function scriptOf(text) { return text.match(/<script>\s*\/\/ ============ Data load ============([\s\S]*?)<\/script>/)[1]; }
-function app(source = scriptOf(html), saved = {}) {
+function app(source = scriptOf(html), saved = {}, fetch = okFetch) {
   const elements = new Map();
   const storage = new Map(Object.entries(saved).map(([k,v]) => [k, JSON.stringify(v)]));
   function element(id) {
@@ -21,9 +26,9 @@ function app(source = scriptOf(html), saved = {}) {
       handlers};
     elements.set(id,el); return el;
   }
-  element('payload').textContent = JSON.stringify({entries:structuredClone(entries)});
+  element('payload').textContent = payload;
   const document={getElementById:element, querySelectorAll:()=>[], addEventListener(){}, createElement:tag=>element('created-'+tag+'-'+elements.size), body:{style:{}}};
-  const context={document, VocabStudy:study, VocabSession:sessions, localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)}, location:{hash:'',pathname:'/',search:''}, history:{replaceState(){},pushState(){}}, console, Date, Math, setTimeout, clearTimeout};
+  const context={document, fetch, VocabStudy:study, VocabSession:sessions, localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v)}, location:{hash:'',pathname:'/',search:''}, history:{replaceState(){},pushState(){}}, console, Date, Math, setTimeout, clearTimeout};
   context.window=context; context.window.scrollTo=()=>{}; context.window.addEventListener=()=>{};
   vm.createContext(context); vm.runInContext(source,context);
   return {run:code=>vm.runInContext(code,context),elements,storage,element};
@@ -141,4 +146,23 @@ test('storage failure preserves current-tab daily progress and warns about persi
   const a=app();a.run("localStorage.setItem=()=>{throw new Error('quota')};startToday();markFlash('unknown')");
   assert.equal(a.run('sessions.progress(todaySession()).completed'),1);
   assert.match(a.element('storageWarning').textContent,/저장하지 못했어요/);
+});
+const settled = () => new Promise(resolve => setImmediate(resolve));
+test('every word has its long explanation in the separate detail file',()=>{
+  const long=rows(detail);
+  assert.deepEqual(ids(long),ids(entries));
+  assert.ok(long.every(w=>w.english&&w.pattern&&w.practice&&Array.isArray(w.senses)));
+  assert.ok(!detail.keys.some(k=>k!=='no'&&k in entries[0]));
+});
+test('a word opened before its explanation arrives shows the basics, then fills in',async()=>{
+  const a=app();a.run('openWord(1)');
+  assert.match(a.element('modalBody').innerHTML,/하나의, 어떤/);assert.match(a.element('modalBody').innerHTML,/불러오는 중/);
+  a.run("setMode('quiz')");assert.ok(a.run("state.quizQuestions.every(q=>q.type!=='english')"));
+  await settled();
+  assert.match(a.element('modalBody').innerHTML,/의미별 풀이/);assert.doesNotMatch(a.element('modalBody').innerHTML,/불러오는 중/);
+});
+test('a failed explanation download is shown and can be retried',async()=>{
+  let tries=0;const a=app(scriptOf(html),{},async()=>{if(!tries++)throw new Error('offline');return okFetch();});
+  await settled();a.run('openWord(1)');assert.match(a.element('modalBody').innerHTML,/다시 불러오기/);
+  a.run('loadDetail()');await settled();assert.match(a.element('modalBody').innerHTML,/의미별 풀이/);
 });
